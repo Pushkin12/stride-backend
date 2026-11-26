@@ -43,7 +43,9 @@ function today() {
 
 app.use(cors());
 app.use(express.json({ limit: "32kb" }));
-const db = new sqlite3.Database(path.join(__dirname, "stride.db"));
+const db = new sqlite3.Database(
+  process.env.DB_PATH || path.join(__dirname, "stride.db")
+);
 db.configure("busyTimeout", 5000);
 const run = (sql, params = []) => new Promise((resolve, reject) => {
   db.run(sql, params, function (err) {
