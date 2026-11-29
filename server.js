@@ -4,7 +4,8 @@
 // Optional: APP_TIMEZONE=Asia/Kolkata, PORT=5050
 // Uploads accept a user JWT or x-api-key. Hardware keys are write-only.
 // Optional .env: HARDWARE_API_KEY=<random key>, HARDWARE_USER_ID=<owner ID>
-// Pressures are raw nonnegative readings, not automatically percentages.
+// Sensor readings are raw nonnegative values, not calibrated percentages.
+// Optional flat fields: piezo1..piezo5 and force1..force4 (all nine together).
 // steps means NEW steps since the previous accepted upload, not a running total.
 // Send sample_id to make retries safe; use a different ID for each new packet.
 
@@ -112,6 +113,11 @@ async function initializeDatabase() {
     user_id INTEGER, left_pressure REAL, right_pressure REAL,
     timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
   )`);
+  // Additive migration: older readings remain, with no invented sensor values.
+  const sensorColumns = await all("PRAGMA table_info(sensor_data)");
+  if (!sensorColumns.some(c => c.name === "sensors_json")) {
+    await run("ALTER TABLE sensor_data ADD COLUMN sensors_json TEXT");
+  }
   // Matches the database supplied in this conversation. Existing rows stay intact.
   await run(`CREATE TABLE IF NOT EXISTS daily_activity (
     activity_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,6 +180,40 @@ function authenticateUpload(req, res, next) {
 
 app.get("/", (req, res) => res.send("Stride Backend Running"));
 
+app.get("/profile", authenticateToken, route(async (req, res) => {
+  const user = await withDatabase(() => get(
+    "SELECT user_id AS id, name, email, age, height_cm AS height, weight_kg AS weight FROM users WHERE user_id = ?",
+    [req.user.id]));
+  if (!user) fail(401, "User account no longer exists");
+  res.set("Cache-Control", "no-store").json(user);
+}));
+
+app.get("/steps/daily", authenticateToken, route(async (req, res) => {
+  const row = await withDatabase(() => get(
+    "SELECT COALESCE(SUM(steps), 0) AS total_steps FROM daily_activity WHERE user_id = ? AND activity_date = ?",
+    [req.user.id, today()]));
+  res.json(row);
+}));
+for (const [endpoint, days] of [["weekly", 7], ["monthly", 30], ["daily-chart", 1]]) {
+  app.get(`/steps/${endpoint}`, authenticateToken, route(async (req, res) => {
+    const rows = await withDatabase(() => all(`SELECT activity_date AS date,
+      COALESCE(SUM(steps), 0) AS total_steps FROM daily_activity
+      WHERE user_id = ? AND activity_date BETWEEN date(?, ?) AND ?
+      GROUP BY activity_date ORDER BY activity_date`,
+      [req.user.id, today(), `-${days - 1} days`, today()]));
+    res.json(rows);
+  }));
+}
+app.get("/pressure/weekly", authenticateToken, route(async (req, res) => {
+  const rows = await withDatabase(() => all(`SELECT date(timestamp, '+5 hours', '+30 minutes') AS date,
+    AVG(left_pressure) AS avg_pressure FROM sensor_data
+    WHERE user_id = ? AND left_pressure IS NOT NULL
+      AND date(timestamp, '+5 hours', '+30 minutes') BETWEEN date(?, '-6 days') AND ?
+    GROUP BY date(timestamp, '+5 hours', '+30 minutes') ORDER BY date`,
+    [req.user.id, today(), today()]));
+  res.json(rows);
+}));
+
 app.post("/auth/register", route(async (req, res) => {
   const { name, email, password } = req.body || {};
   if (typeof name !== "string" || name.trim().length < 2 || name.length > 200)
@@ -212,6 +252,19 @@ app.post("/auth/login", route(async (req, res) => {
   res.json({ message: "Login successful", user: safeUser, token: generateToken(safeUser) });
 }));
 
+const SENSOR_FIELDS = ["piezo1", "piezo2", "piezo3", "piezo4", "piezo5",
+  "force1", "force2", "force3", "force4"];
+function sensorValues(body) {
+  if (!SENSOR_FIELDS.some(key => body[key] !== undefined)) return null;
+  const sensors = {};
+  for (const key of SENSOR_FIELDS) {
+    const value = body[key];
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
+      fail(400, `${key} must be a nonnegative JSON number; send all nine sensors together`);
+    sensors[key] = value;
+  }
+  return sensors;
+}
 function pressure(value) {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
     fail(400, "Pressure must be a nonnegative JSON number");
@@ -221,7 +274,7 @@ function validateFoot(req) {
   if (!["left", "right"].includes(req.params.foot)) fail(400, "Foot must be left or right");
   return req.params.foot;
 }
-async function storeReading(req, res, leftPressure, rightPressure) {
+async function storeReading(req, res, leftPressure, rightPressure, sensors = null) {
   const body = req.body || {};
   // Ownership comes from the verified token, never a caller-selected user_id.
   if (body.user_id !== undefined && Number(body.user_id) !== req.user.id)
@@ -232,7 +285,9 @@ async function storeReading(req, res, leftPressure, rightPressure) {
   if (sampleId !== undefined && (typeof sampleId !== "string" ||
       !sampleId.trim() || sampleId.length > 128))
     fail(400, "sample_id must be a nonempty string up to 128 characters");
-  const payload = JSON.stringify([leftPressure, rightPressure, steps]);
+  const packet = [leftPressure, rightPressure, steps];
+  if (sensors) packet.push(sensors);
+  const payload = JSON.stringify(packet);
   const duplicate = await withDatabase(() => transaction(async () => {
     const user = await get("SELECT user_id FROM users WHERE user_id = ?", [req.user.id]);
     if (!user) fail(401, "User account no longer exists");
@@ -246,8 +301,8 @@ async function storeReading(req, res, leftPressure, rightPressure) {
       await run("INSERT INTO sensor_packets(user_id, sample_id, payload) VALUES (?, ?, ?)",
         [req.user.id, sampleId, payload]);
     }
-    await run("INSERT INTO sensor_data(user_id, left_pressure, right_pressure) VALUES (?, ?, ?)",
-      [req.user.id, leftPressure, rightPressure]);
+    await run("INSERT INTO sensor_data(user_id, left_pressure, right_pressure, sensors_json) VALUES (?, ?, ?, ?)",
+      [req.user.id, leftPressure, rightPressure, sensors ? JSON.stringify(sensors) : null]);
     const date = today();
     const activity = await get(`SELECT activity_id FROM daily_activity
       WHERE user_id = ? AND activity_date = ? ORDER BY activity_id LIMIT 1`, [req.user.id, date]);
@@ -268,6 +323,8 @@ async function storeReading(req, res, leftPressure, rightPressure) {
 // Combined upload: send x-api-key or Authorization: Bearer <user token>.
 app.post("/sensor", authenticateUpload, route(async (req, res) => {
   const body = req.body || {};
+  if (SENSOR_FIELDS.some(key => body[key] !== undefined))
+    fail(400, "Use /sensor/left or /sensor/right for individual sensor values");
   await storeReading(req, res, pressure(body.left_pressure), pressure(body.right_pressure));
 }));
 // Separate endpoints: POST /sensor/left and POST /sensor/right.
@@ -275,8 +332,13 @@ app.post("/sensor", authenticateUpload, route(async (req, res) => {
 // Each foot reports only its own new footfalls. Do not send a shared total twice.
 app.post("/sensor/:foot", authenticateUpload, route(async (req, res) => {
   const foot = validateFoot(req);
-  const reading = pressure((req.body || {}).pressure);
-  await storeReading(req, res, foot === "left" ? reading : null, foot === "right" ? reading : null);
+  const body = req.body || {};
+  const sensors = sensorValues(body);
+  // Accept the existing Arduino payload. If pressure is omitted, use a raw force sum.
+  const reading = pressure(body.pressure === undefined && sensors
+    ? sensors.force1 + sensors.force2 + sensors.force3 + sensors.force4 : body.pressure);
+  await storeReading(req, res, foot === "left" ? reading : null,
+    foot === "right" ? reading : null, sensors);
 }));
 
 // GET /sensor/left/latest or /sensor/right/latest for the signed-in user.
@@ -284,10 +346,16 @@ app.get("/sensor/:foot/latest", authenticateToken, route(async (req, res) => {
   const foot = validateFoot(req);
   const column = foot === "left" ? "left_pressure" : "right_pressure";
   // column is selected from the two constants above, never raw caller input.
-  const row = await withDatabase(() => get(`SELECT id, ${column} AS pressure, timestamp
+  const row = await withDatabase(() => get(`SELECT id, ${column} AS pressure, timestamp, sensors_json
     FROM sensor_data WHERE user_id = ? AND ${column} IS NOT NULL
     ORDER BY id DESC LIMIT 1`, [req.user.id]));
-  res.json({ foot, reading: row || null });
+  res.set("Cache-Control", "no-store");
+  const sensors = row && row.sensors_json ? JSON.parse(row.sensors_json) : null;
+  res.json({ foot, reading: row ? {
+    id: row.id, pressure: row.pressure,
+    timestamp: row.timestamp.replace(" ", "T") + "Z",
+    ...Object.fromEntries(SENSOR_FIELDS.map(key => [key, sensors ? sensors[key] : null]))
+  } : null });
 }));
 
 app.get("/dashboard/:userId", authenticateToken, route(async (req, res) => {
