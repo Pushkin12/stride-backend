@@ -273,7 +273,7 @@ for (const [endpoint, days] of [["weekly", 7], ["monthly", 30], ["daily-chart", 
       COALESCE(SUM(steps), 0) AS total_steps FROM daily_activity
       WHERE user_id = ? AND activity_date BETWEEN date(?, ?) AND ?
       GROUP BY activity_date ORDER BY activity_date`,
-      [req.user.id, today(), \`-\${days - 1} days\`, today()]
+     [req.user.id, today(), "-" + (days - 1) + " days", today()]
     ));
     res.json(rows);
   }));
